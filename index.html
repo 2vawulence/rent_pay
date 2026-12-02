@@ -13,6 +13,79 @@
 </head>
 <body>
 
+  <!-- ========= PAGE DE CONNEXION SÉCURISÉE (BLEU CIEL & MARIAL) ========= -->
+  <section id="login-screen" class="login-screen" aria-label="Connexion RentPay">
+    <div class="editorial-strip">
+      <span class="editorial-dot"></span>
+      <span>BUREAU FINANCIER &amp; PATRIMOINE — ACCÈS PRIVÉ</span>
+    </div>
+
+    <div class="login-stage">
+      <div class="login-card">
+        <div class="login-card-banner">
+          <div class="brand">
+            <div class="brand-logo">RP</div>
+            <div>
+              <h1 class="brand-title">Rent<span>Pay</span></h1>
+              <p class="brand-sub">Gestion locative &amp; Patrimoine</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="login-card-body">
+          <form id="login-form" class="login-form" autocomplete="on" novalidate>
+            <div class="login-field">
+              <label for="login-username">Nom d'utilisateur</label>
+              <input
+                type="text"
+                id="login-username"
+                name="username"
+                class="input-field"
+                placeholder="Ex : boss"
+                autocomplete="username"
+                required
+              />
+            </div>
+
+            <div class="login-field">
+              <label for="login-password">Mot de passe</label>
+              <div class="login-pw-wrap">
+                <input
+                  type="password"
+                  id="login-password"
+                  name="password"
+                  class="input-field"
+                  placeholder="••••••••"
+                  autocomplete="current-password"
+                  required
+                />
+                <button
+                  type="button"
+                  id="login-toggle-pw"
+                  class="login-pw-toggle"
+                  aria-pressed="false"
+                >Afficher</button>
+              </div>
+            </div>
+
+            <div id="login-alert" class="login-alert" role="alert" hidden></div>
+
+            <button type="submit" id="login-submit-btn" class="btn btn-primary login-submit-btn">
+              🔒 Ouvrir la session
+            </button>
+          </form>
+
+          <div class="login-card-footer">
+            <span>Fermeture auto : 10:00</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ========= APPLICATION PROTÉGÉE (MASQUÉE TANT QUE NON CONNECTÉ) ========= -->
+  <div id="app-shell" hidden style="display: none;">
+
   <!-- ========= RAMP EDITORIAL ANNOUNCEMENT STRIP ========= -->
   <div class="editorial-strip">
     <span class="editorial-dot"></span>
@@ -45,6 +118,12 @@
           <button class="btn btn-secondary" onclick="openPaymentModal()">Encaisser un loyer</button>
           <button class="btn btn-secondary" onclick="openTenantModal()">+ Logement</button>
           <button class="btn btn-secondary" onclick="openRepairModal()">+ Réparation</button>
+        </div>
+
+        <div class="session-pill" id="session-pill" title="La session se ferme automatiquement après 10 minutes">
+          <span class="session-pill-user" id="session-user-label">boss</span>
+          <span class="session-pill-timer" id="session-countdown">10:00</span>
+          <button type="button" class="btn btn-ghost session-logout-btn" onclick="RentPayAuth.logout('manual')">Verrouiller</button>
         </div>
       </div>
     </div>
@@ -287,16 +366,53 @@
     </section>
 
     <!-- ==========================================
-         TAB 4 : RETARDS DE PAIEMENT
+         TAB 4 : RETARDS DE PAIEMENT & RELANCES WHATSAPP (J+1 / J+7 / J+15)
          ========================================== -->
     <section class="tab-panel" id="tab-late">
       <div class="card">
-        <div class="card-header">
+        <div class="card-header flex-wrap">
           <div>
-            <h2 class="card-title">Loyers en retard — Année <span id="late-year-lbl">2026</span></h2>
-            <p class="card-sub">Tout loyer dont la date limite est dépassée avec un reste à payer</p>
+            <h2 class="card-title">Loyers en retard &amp; Relances WhatsApp — Année <span id="late-year-lbl">2026</span></h2>
+            <p class="card-sub">Suivi des échéances dépassées avec relances automatiques graduées à J+1, J+7 et J+15 via WhatsApp</p>
+          </div>
+          <div class="filter-bar">
+            <select id="late-stage-filter" class="input-field" onchange="renderLateTab(loadDB())">
+              <option value="all">Tous les retards</option>
+              <option value="pending_send">Relances à envoyer (non envoyées)</option>
+              <option value="1">Palier J+1 (1 à 6 jours)</option>
+              <option value="7">Palier J+7 (7 à 14 jours)</option>
+              <option value="15">Palier J+15 (15 jours et +)</option>
+            </select>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-batch-whatsapp" onclick="openWhatsAppQueueModal()">
+              📲 Lancer les relances en attente
+            </button>
           </div>
         </div>
+
+        <div class="relance-stages-grid" id="relance-stages-grid">
+          <button type="button" class="relance-stage-card" data-stage="1" onclick="toggleLateStageFilter('1')">
+            <div class="relance-stage-top">
+              <span class="relance-stage-title">Palier J+1 · Rappel courtois</span>
+              <span class="relance-stage-num" id="stage-j1-count">0</span>
+            </div>
+            <div class="relance-stage-sub" id="stage-j1-pending">0 relance(s) à envoyer</div>
+          </button>
+          <button type="button" class="relance-stage-card" data-stage="7" onclick="toggleLateStageFilter('7')">
+            <div class="relance-stage-top">
+              <span class="relance-stage-title">Palier J+7 · Relance ferme</span>
+              <span class="relance-stage-num" id="stage-j7-count">0</span>
+            </div>
+            <div class="relance-stage-sub" id="stage-j7-pending">0 relance(s) à envoyer</div>
+          </button>
+          <button type="button" class="relance-stage-card" data-stage="15" onclick="toggleLateStageFilter('15')">
+            <div class="relance-stage-top">
+              <span class="relance-stage-title">Palier J+15 · Mise en demeure</span>
+              <span class="relance-stage-num" id="stage-j15-count">0</span>
+            </div>
+            <div class="relance-stage-sub" id="stage-j15-pending">0 relance(s) à envoyer</div>
+          </button>
+        </div>
+
         <div class="table-responsive">
           <table class="data-table">
             <thead>
@@ -307,6 +423,7 @@
                 <th>Bien & Zone</th>
                 <th>Date limite</th>
                 <th>Retard</th>
+                <th>Relance WhatsApp</th>
                 <th class="num">Loyer dû</th>
                 <th class="num">Déjà versé</th>
                 <th class="num">Reste à payer</th>
@@ -1083,6 +1200,10 @@
   <!-- CONTENEUR DE NOTIFICATIONS -->
   <div id="wave-toast-container" class="wave-toast-container"></div>
 
+  </div><!-- /#app-shell -->
+
+  <script src="auth-config.js"></script>
+  <script src="auth.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

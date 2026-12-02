@@ -1,7 +1,7 @@
 /**
- * RENT PAY — Serveur Privé (Magic Link + Anti-Indexation + Récepteur Webhooks Jèko)
+ * RENT PAY — Serveur Privé (Connexion Boss + Session 10 min + Anti-Indexation + Webhooks Jèko)
  * Démarrage : node server.js
- * Accès autorisé uniquement via : http://localhost:3000/?token=<ACCESS_TOKEN>
+ * Connexion : http://localhost:3000/login (identifiants configurables dans .env)
  */
 
 const http = require('http');
@@ -12,8 +12,8 @@ const crypto = require('crypto');
 const ROOT_DIR = __dirname;
 const PORT = Number(process.env.PORT) || 3000;
 const WEBHOOK_LOG_FILE = path.join(ROOT_DIR, 'jeko-webhooks.json');
-const AUTH_COOKIE_NAME = 'rentpay_auth';
-const COOKIE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60; // 7 jours (604800s)
+const SESSION_COOKIE_NAME = 'rentpay_session';
+const MAGIC_COOKIE_NAME = 'rentpay_auth';
 
 // Chargement du fichier .env s'il existe
 const envPath = path.join(ROOT_DIR, '.env');
@@ -31,88 +31,190 @@ if (fs.existsSync(envPath)) {
   }
 }
 
+const AUTH_USERNAME = (process.env.AUTH_USERNAME || 'boss').trim();
+const AUTH_PASSWORD = process.env.AUTH_PASSWORD || '';
+const AUTH_PASSWORD_SALT = process.env.AUTH_PASSWORD_SALT || 'rentpay_ahyi_2026_v1';
+const AUTH_PASSWORD_HASH = (
+  process.env.AUTH_PASSWORD_HASH ||
+  '911dd264402384f8b9dc75c3e1c8e237d8b1bfeacc4428e6ed8e526711af4b42'
+).toLowerCase();
+const SESSION_DURATION_MINUTES = Math.max(1, Number(process.env.SESSION_DURATION_MINUTES) || 10);
+const SESSION_MAX_AGE_SECONDS = SESSION_DURATION_MINUTES * 60;
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+
 const ACCESS_TOKEN = process.env.ACCESS_TOKEN || '';
 const JEKO_WEBHOOK_SECRET = process.env.JEKO_WEBHOOK_SECRET || '';
 
+// Limiteur anti-force brute en mémoire (5 tentatives échouées -> blocage 60s)
+const loginAttemptsByIp = new Map();
+const MAX_ATTEMPTS = 5;
+const LOCKOUT_MS = 60 * 1000;
+
 const ALLOWED_FILES = new Map([
-  ['/',             { file: 'index.html', type: 'text/html; charset=utf-8' }],
-  ['/index.html',   { file: 'index.html', type: 'text/html; charset=utf-8' }],
-  ['/style.css',    { file: 'style.css',  type: 'text/css; charset=utf-8' }],
-  ['/app.js',       { file: 'app.js',     type: 'application/javascript; charset=utf-8' }],
-  ['/DESIGN.md',    { file: 'DESIGN.md',  type: 'text/markdown; charset=utf-8' }],
-  ['/README.md',    { file: 'README.md',  type: 'text/markdown; charset=utf-8' }],
+  ['/',               { file: 'index.html',     type: 'text/html; charset=utf-8' }],
+  ['/index.html',     { file: 'index.html',     type: 'text/html; charset=utf-8' }],
+  ['/style.css',      { file: 'style.css',      type: 'text/css; charset=utf-8' }],
+  ['/auth-config.js', { file: 'auth-config.js', type: 'application/javascript; charset=utf-8' }],
+  ['/auth.js',        { file: 'auth.js',        type: 'application/javascript; charset=utf-8' }],
+  ['/app.js',         { file: 'app.js',         type: 'application/javascript; charset=utf-8' }],
+  ['/DESIGN.md',      { file: 'DESIGN.md',      type: 'text/markdown; charset=utf-8' }],
+  ['/README.md',      { file: 'README.md',      type: 'text/markdown; charset=utf-8' }],
 ]);
 
-const FORBIDDEN_HTML = `<!DOCTYPE html>
+const LOGIN_HTML = `<!DOCTYPE html>
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="robots" content="noindex, nofollow" />
-  <title>403 Forbidden — Accès refusé</title>
-  <style>
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: #f2f7fc;
-      color: #081c33;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      min-height: 100vh;
-      margin: 0;
-      padding: 24px;
-    }
-    .box {
-      background: #ffffff;
-      border: 1px solid #cfe2f5;
-      border-radius: 16px;
-      padding: 32px;
-      max-width: 440px;
-      width: 100%;
-      text-align: center;
-    }
-    .code {
-      display: inline-block;
-      font-size: 0.75rem;
-      font-weight: 600;
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
-      color: #be123c;
-      background: rgba(190, 18, 60, 0.09);
-      border: 1px solid rgba(190, 18, 60, 0.25);
-      padding: 4px 10px;
-      border-radius: 6px;
-      margin-bottom: 12px;
-    }
-    h1 {
-      font-size: 1.35rem;
-      font-weight: 500;
-      margin: 0 0 8px;
-      letter-spacing: -0.02em;
-    }
-    p {
-      font-size: 0.88rem;
-      color: #567699;
-      line-height: 1.5;
-      margin: 0;
-    }
-  </style>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'self';" />
+  <title>Connexion — Rent Pay</title>
+  <link rel="stylesheet" href="/style.css" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
 </head>
 <body>
-  <div class="box">
-    <span class="code">403 Forbidden</span>
-    <h1>Accès refusé</h1>
-    <p>Cette application est strictement privée. Un lien d'accès valide est requis pour consulter cette page.</p>
-  </div>
+  <section class="login-screen" aria-label="Connexion RentPay">
+    <div class="editorial-strip">
+      <span class="editorial-dot"></span>
+      <span>BUREAU FINANCIER &amp; PATRIMOINE — ACCÈS PRIVÉ</span>
+    </div>
+    <div class="login-stage">
+      <div class="login-card">
+        <div class="login-card-banner">
+          <div class="brand">
+            <div class="brand-logo">RP</div>
+            <div>
+              <h1 class="brand-title">Rent<span>Pay</span></h1>
+              <p class="brand-sub">Gestion locative &amp; Patrimoine</p>
+            </div>
+          </div>
+        </div>
+        <div class="login-card-body">
+          <form id="srv-login-form" class="login-form" autocomplete="on" novalidate>
+            <div class="login-field">
+              <label for="srv-username">Nom d'utilisateur</label>
+              <input type="text" id="srv-username" name="username" class="input-field" placeholder="Ex : boss" autocomplete="username" required />
+            </div>
+            <div class="login-field">
+              <label for="srv-password">Mot de passe</label>
+              <div class="login-pw-wrap">
+                <input type="password" id="srv-password" name="password" class="input-field" placeholder="••••••••" autocomplete="current-password" required />
+                <button type="button" id="srv-toggle-pw" class="login-pw-toggle" aria-pressed="false">Afficher</button>
+              </div>
+            </div>
+            <div id="srv-login-alert" class="login-alert" role="alert" hidden></div>
+            <button type="submit" id="srv-submit-btn" class="btn btn-primary login-submit-btn">🔒 Ouvrir la session</button>
+          </form>
+          <div class="login-card-footer">
+            <span>Fermeture auto : ${SESSION_DURATION_MINUTES}:00</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+  <script>
+    (function () {
+      const form = document.getElementById('srv-login-form');
+      const alertBox = document.getElementById('srv-login-alert');
+      const pwInput = document.getElementById('srv-password');
+      const toggleBtn = document.getElementById('srv-toggle-pw');
+
+      function showAlert(msg, kind) {
+        if (!msg) { alertBox.hidden = true; alertBox.textContent = ''; return; }
+        alertBox.hidden = false;
+        alertBox.textContent = msg;
+        alertBox.className = 'login-alert ' + (kind === 'warn' ? 'login-alert-warn' : 'login-alert-error');
+      }
+
+      if (new URLSearchParams(window.location.search).get('expired') === '1') {
+        showAlert('Votre session de ${SESSION_DURATION_MINUTES} minutes a expiré. Veuillez vous reconnecter.', 'warn');
+      }
+
+      toggleBtn.addEventListener('click', function () {
+        const show = pwInput.type === 'password';
+        pwInput.type = show ? 'text' : 'password';
+        toggleBtn.textContent = show ? 'Masquer' : 'Afficher';
+        toggleBtn.setAttribute('aria-pressed', show ? 'true' : 'false');
+      });
+
+      form.addEventListener('submit', async function (e) {
+        e.preventDefault();
+        const username = document.getElementById('srv-username').value.trim();
+        const password = pwInput.value;
+        if (!username || !password) {
+          showAlert('Veuillez saisir votre nom d’utilisateur et votre mot de passe.', 'error');
+          return;
+        }
+        try {
+          const res = await fetch('/api/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username, password })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.authenticated) {
+            window.location.replace('/');
+            return;
+          }
+          showAlert(data.error || 'Identifiants incorrects.', 'error');
+          pwInput.value = '';
+          pwInput.focus();
+        } catch (_) {
+          showAlert('Erreur de communication avec le serveur.', 'error');
+        }
+      });
+    })();
+  </script>
 </body>
 </html>`;
 
 function safeEqual(aStr, bStr) {
-  if (!aStr || !bStr) return false;
+  if (aStr == null || bStr == null) return false;
   const a = Buffer.from(String(aStr), 'utf8');
   const b = Buffer.from(String(bStr), 'utf8');
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
+}
+
+function sha256Salted(password) {
+  return crypto.createHash('sha256').update(`${AUTH_PASSWORD_SALT}:${password}`, 'utf8').digest('hex');
+}
+
+function verifyCredentials(username, password) {
+  const userOk = safeEqual(String(username || '').trim().toLowerCase(), AUTH_USERNAME.toLowerCase());
+  let passOk = false;
+  if (AUTH_PASSWORD) {
+    passOk = safeEqual(String(password || ''), AUTH_PASSWORD);
+  } else {
+    passOk = safeEqual(sha256Salted(String(password || '')), AUTH_PASSWORD_HASH);
+  }
+  return userOk && passOk;
+}
+
+function createSignedSessionToken(username) {
+  const now = Date.now();
+  const exp = now + SESSION_MAX_AGE_SECONDS * 1000;
+  const payload = Buffer.from(JSON.stringify({ u: username, iat: now, exp }), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  return { token: `${payload}.${sig}`, expiresAt: exp };
+}
+
+function verifySignedSessionToken(token) {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(payloadB64).digest('base64url');
+  if (!safeEqual(sigB64, expectedSig)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (!parsed || !parsed.u || !parsed.exp || Date.now() >= Number(parsed.exp)) return null;
+    return parsed;
+  } catch (_) {
+    return null;
+  }
 }
 
 function parseCookies(cookieHeader) {
@@ -131,6 +233,49 @@ function parseCookies(cookieHeader) {
     }
   });
   return out;
+}
+
+function buildCookie(name, value, maxAgeSeconds, req) {
+  const isHttps = req.headers['x-forwarded-proto'] === 'https' || req.socket?.encrypted;
+  const parts = [
+    `${name}=${encodeURIComponent(value)}`,
+    'Path=/',
+    `Max-Age=${maxAgeSeconds}`,
+    'HttpOnly',
+    'SameSite=Strict'
+  ];
+  if (isHttps) parts.push('Secure');
+  return parts.join('; ');
+}
+
+function getClientIp(req) {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+function readJsonBody(req, maxBytes = 16 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', chunk => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        req.destroy();
+        reject(new Error('Body too large'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
+      } catch (_) {
+        resolve({});
+      }
+    });
+    req.on('error', reject);
+  });
 }
 
 function loadWebhookEvents() {
@@ -182,18 +327,18 @@ function sendJson(res, statusCode, payload, extraHeaders = {}) {
   res.end(body);
 }
 
-function sendForbidden(res) {
-  res.writeHead(403, baseHeaders({
+function sendLoginPage(res, statusCode = 200) {
+  res.writeHead(statusCode, baseHeaders({
     'Content-Type': 'text/html; charset=utf-8'
   }));
-  res.end(FORBIDDEN_HTML);
+  res.end(LOGIN_HTML);
 }
 
 function handleRequest(req, res) {
   const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = parsedUrl.pathname;
 
-  // 1. Fichier robots.txt public (Méthode 1 : Blocage d'indexation)
+  // 1. Fichier robots.txt public
   if (pathname === '/robots.txt' && req.method === 'GET') {
     res.writeHead(200, baseHeaders({
       'Content-Type': 'text/plain; charset=utf-8'
@@ -202,7 +347,15 @@ function handleRequest(req, res) {
     return;
   }
 
-  // 2. Endpoint Webhook Jèko (/webhooks/jeko — authentifié par HMAC-SHA256)
+  // 2. Feuille de style publique pour afficher la page de connexion dans le même bleu
+  if (pathname === '/style.css' && req.method === 'GET') {
+    const cssPath = path.join(ROOT_DIR, 'style.css');
+    res.writeHead(200, baseHeaders({ 'Content-Type': 'text/css; charset=utf-8' }));
+    res.end(fs.readFileSync(cssPath));
+    return;
+  }
+
+  // 3. Endpoint Webhook Jèko (/webhooks/jeko — authentifié par HMAC-SHA256)
   if (pathname === '/webhooks/jeko' && req.method === 'POST') {
     const chunks = [];
     let totalBytes = 0;
@@ -251,37 +404,117 @@ function handleRequest(req, res) {
     return;
   }
 
-  // 3. Middleware Magic Link / Token Secret (Méthode 2)
-  if (!ACCESS_TOKEN) {
-    return sendForbidden(res);
+  // 4. Routes d'authentification (Page /login, POST /api/login, POST /api/logout, GET /api/session)
+  if (pathname === '/login' && req.method === 'GET') {
+    return sendLoginPage(res, 200);
   }
 
-  const queryToken = parsedUrl.searchParams.get('token');
+  if (pathname === '/api/login' && req.method === 'POST') {
+    const ip = getClientIp(req);
+    const now = Date.now();
+    const record = loginAttemptsByIp.get(ip) || { count: 0, lockedUntil: 0 };
+
+    if (record.lockedUntil > now) {
+      const waitSec = Math.ceil((record.lockedUntil - now) / 1000);
+      return sendJson(res, 429, {
+        authenticated: false,
+        error: `Trop de tentatives échouées. Réessayez dans ${waitSec} s.`
+      });
+    }
+
+    readJsonBody(req).then(body => {
+      const username = body?.username || '';
+      const password = body?.password || '';
+
+      if (!verifyCredentials(username, password)) {
+        const nextCount = (record.lockedUntil && record.lockedUntil <= now ? 0 : record.count) + 1;
+        if (nextCount >= MAX_ATTEMPTS) {
+          loginAttemptsByIp.set(ip, { count: nextCount, lockedUntil: now + LOCKOUT_MS });
+          return sendJson(res, 429, {
+            authenticated: false,
+            error: `Trop de tentatives échouées. Compte bloqué pendant ${LOCKOUT_MS / 1000} s.`
+          });
+        }
+        loginAttemptsByIp.set(ip, { count: nextCount, lockedUntil: 0 });
+        return sendJson(res, 401, {
+          authenticated: false,
+          error: `Identifiants incorrects. (${MAX_ATTEMPTS - nextCount} tentative(s) restante(s))`
+        });
+      }
+
+      loginAttemptsByIp.delete(ip);
+      const session = createSignedSessionToken(AUTH_USERNAME);
+      return sendJson(
+        res,
+        200,
+        {
+          authenticated: true,
+          username: AUTH_USERNAME,
+          expiresAt: session.expiresAt,
+          durationSeconds: SESSION_MAX_AGE_SECONDS
+        },
+        { 'Set-Cookie': buildCookie(SESSION_COOKIE_NAME, session.token, SESSION_MAX_AGE_SECONDS, req) }
+      );
+    }).catch(() => {
+      sendJson(res, 400, { authenticated: false, error: 'Requête invalide' });
+    });
+    return;
+  }
+
+  if (pathname === '/api/logout' && req.method === 'POST') {
+    return sendJson(
+      res,
+      200,
+      { authenticated: false },
+      { 'Set-Cookie': buildCookie(SESSION_COOKIE_NAME, '', 0, req) }
+    );
+  }
+
+  // 5. Vérification de session (Cookie signé 10 min OU Magic Link ACCESS_TOKEN si configuré)
   const cookies = parseCookies(req.headers.cookie || '');
-  const cookieToken = cookies[AUTH_COOKIE_NAME];
+  const sessionData = verifySignedSessionToken(cookies[SESSION_COOKIE_NAME]);
 
-  const isQueryValid = queryToken ? safeEqual(queryToken, ACCESS_TOKEN) : false;
-  const isCookieValid = cookieToken ? safeEqual(cookieToken, ACCESS_TOKEN) : false;
+  const queryToken = parsedUrl.searchParams.get('token');
+  const magicCookieToken = cookies[MAGIC_COOKIE_NAME];
+  const isMagicValid = Boolean(
+    ACCESS_TOKEN &&
+    ((queryToken && safeEqual(queryToken, ACCESS_TOKEN)) ||
+     (magicCookieToken && safeEqual(magicCookieToken, ACCESS_TOKEN)))
+  );
 
-  if (!isQueryValid && !isCookieValid) {
-    return sendForbidden(res);
+  if (pathname === '/api/session' && req.method === 'GET') {
+    if (sessionData) {
+      return sendJson(res, 200, {
+        authenticated: true,
+        username: sessionData.u,
+        expiresAt: sessionData.exp
+      });
+    }
+    if (isMagicValid) {
+      return sendJson(res, 200, {
+        authenticated: true,
+        username: AUTH_USERNAME,
+        expiresAt: Date.now() + SESSION_MAX_AGE_SECONDS * 1000
+      });
+    }
+    return sendJson(res, 401, { authenticated: false });
+  }
+
+  if (!sessionData && !isMagicValid) {
+    if (pathname === '/' || pathname === '/index.html') {
+      res.writeHead(302, baseHeaders({ Location: '/login' }));
+      res.end();
+      return;
+    }
+    return sendJson(res, 401, { error: 'Session requise ou expirée' });
   }
 
   const extraHeaders = {};
-  if (isQueryValid) {
-    const isHttps = req.headers['x-forwarded-proto'] === 'https' || req.socket?.encrypted;
-    const cookieParts = [
-      `${AUTH_COOKIE_NAME}=${encodeURIComponent(ACCESS_TOKEN)}`,
-      'Path=/',
-      `Max-Age=${COOKIE_MAX_AGE_SECONDS}`,
-      'HttpOnly',
-      'SameSite=Strict'
-    ];
-    if (isHttps) cookieParts.push('Secure');
-    extraHeaders['Set-Cookie'] = cookieParts.join('; ');
+  if (ACCESS_TOKEN && queryToken && safeEqual(queryToken, ACCESS_TOKEN)) {
+    extraHeaders['Set-Cookie'] = buildCookie(MAGIC_COOKIE_NAME, ACCESS_TOKEN, SESSION_MAX_AGE_SECONDS, req);
   }
 
-  // 4. API interne : liste des webhooks Jèko reçus
+  // 6. API interne : liste des webhooks Jèko reçus
   if (pathname === '/api/jeko/webhooks' && req.method === 'GET') {
     return sendJson(res, 200, {
       merchant: 'Ahyi Rent',
@@ -290,7 +523,7 @@ function handleRequest(req, res) {
     }, extraHeaders);
   }
 
-  // 5. Fichiers de l'application Rent Pay
+  // 7. Fichiers protégés de l'application Rent Pay
   if (req.method === 'GET' && ALLOWED_FILES.has(pathname)) {
     const entry = ALLOWED_FILES.get(pathname);
     const fullPath = path.join(ROOT_DIR, entry.file);
@@ -316,7 +549,8 @@ if (require.main === module) {
   server.listen(PORT, () => {
     console.log(`============================================================`);
     console.log(`  RENT PAY (Ahyi Rent) — Serveur Privé Actif`);
-    console.log(`  URL Magic Link : http://localhost:${PORT}/?token=${ACCESS_TOKEN}`);
+    console.log(`  Connexion : http://localhost:${PORT}/login`);
+    console.log(`  Utilisateur : ${AUTH_USERNAME} · Session : ${SESSION_DURATION_MINUTES} min`);
     console.log(`============================================================`);
   });
 }

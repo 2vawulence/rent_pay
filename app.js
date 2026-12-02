@@ -598,6 +598,7 @@ function loadDB() {
     db.payments = db.payments || [];
     db.repairs = db.repairs || [];
     db.taxes = db.taxes || [];
+    db.remindersSent = db.remindersSent && typeof db.remindersSent === 'object' ? db.remindersSent : {};
     db.settings = {
       taxLateRate: 1.5,
       waveReceiverPhone: '0705180954',
@@ -1180,13 +1181,90 @@ function renderAnalyticsTab(db) {
     </tr>`;
 }
 
-/* ── 4. RETARDS ──────────────────────────────────────────── */
+/* ── 4. RETARDS & RELANCES WHATSAPP (J+1 / J+7 / J+15) ───── */
+const REMINDER_STAGES = {
+  1:  { stage: 1,  code: 'J+1',  short: 'Rappel courtois' },
+  7:  { stage: 7,  code: 'J+7',  short: 'Relance ferme' },
+  15: { stage: 15, code: 'J+15', short: 'Mise en demeure' }
+};
+
+function getReminderStageForDays(daysLate) {
+  if (daysLate >= 15) return 15;
+  if (daysLate >= 7) return 7;
+  if (daysLate >= 1) return 1;
+  return 0;
+}
+
+function getReminderLogKey(tenantId, ym, stage) {
+  return `${tenantId}|${ym}|${stage}`;
+}
+
+function getReminderSentAt(db, tenantId, ym, stage) {
+  return db.remindersSent?.[getReminderLogKey(tenantId, ym, stage)] || '';
+}
+
+function getYearLateItems(db, year) {
+  const items = [];
+  for (let m = 1; m <= 12; m++) {
+    computeMonthAggregate(db, periodKey(year, m)).lateRows.forEach(r => {
+      const stage = getReminderStageForDays(r.daysLate);
+      const sentAt = stage ? getReminderSentAt(db, r.tenant.id, r.ym, stage) : '';
+      items.push({ ...r, stage, sentAt });
+    });
+  }
+  return items;
+}
+
+function toggleLateStageFilter(stageStr) {
+  const sel = document.getElementById('late-stage-filter');
+  if (!sel) return;
+  sel.value = sel.value === stageStr ? 'all' : stageStr;
+  renderLateTab(loadDB());
+}
+
 function renderLateTab(db) {
   document.getElementById('late-year-lbl').textContent = selectedYear;
-  const items = [];
-  for (let m = 1; m <= 12; m++) computeMonthAggregate(db, periodKey(selectedYear, m)).lateRows.forEach(r => items.push(r));
+  const allItems = getYearLateItems(db, selectedYear);
 
-  document.getElementById('late-payments-tbody').innerHTML = items.length ? items.map(r => `
+  const stageCounts = { 1: 0, 7: 0, 15: 0 };
+  const stagePending = { 1: 0, 7: 0, 15: 0 };
+  allItems.forEach(r => {
+    if (!r.stage) return;
+    stageCounts[r.stage]++;
+    if (!r.sentAt) stagePending[r.stage]++;
+  });
+
+  [1, 7, 15].forEach(st => {
+    const cEl = document.getElementById(`stage-j${st}-count`);
+    const pEl = document.getElementById(`stage-j${st}-pending`);
+    if (cEl) cEl.textContent = String(stageCounts[st]);
+    if (pEl) pEl.textContent = `${stagePending[st]} relance(s) à envoyer`;
+  });
+
+  const filterVal = document.getElementById('late-stage-filter')?.value || 'all';
+  document.querySelectorAll('.relance-stage-card').forEach(card => {
+    card.classList.toggle('active', card.dataset.stage === filterVal);
+  });
+
+  const totalPending = stagePending[1] + stagePending[7] + stagePending[15];
+  const batchBtn = document.getElementById('btn-batch-whatsapp');
+  if (batchBtn) {
+    batchBtn.textContent = `📲 Lancer les relances en attente (${totalPending})`;
+    batchBtn.disabled = totalPending === 0;
+  }
+
+  const items = allItems.filter(r => {
+    if (filterVal === 'pending_send') return r.stage > 0 && !r.sentAt;
+    if (filterVal === '1' || filterVal === '7' || filterVal === '15') return String(r.stage) === filterVal;
+    return true;
+  });
+
+  document.getElementById('late-payments-tbody').innerHTML = items.length ? items.map(r => {
+    const stageMeta = REMINDER_STAGES[r.stage] || REMINDER_STAGES[1];
+    const sentBadge = r.sentAt
+      ? `<span class="badge badge-sent">✓ Envoyé ${stageMeta.code}</span><div class="text-muted" style="font-size:0.68rem; margin-top:2px;">${fmtDateFR(r.sentAt.slice(0, 10))}</div>`
+      : `<span class="badge badge-partial">À envoyer · ${stageMeta.code}</span>`;
+    return `
     <tr>
       <td><strong>${fmtPeriodLabel(r.ym)}</strong></td>
       <td>${renderUnitNo(r.tenant)}</td>
@@ -1194,22 +1272,25 @@ function renderLateTab(db) {
       <td><div class="text-gold" style="font-weight:600; font-size:0.79rem;">${esc(r.tenant.unit)}</div>${renderLocationCell(r.tenant)}</td>
       <td>${fmtDateFR(r.dueDate)}</td>
       <td><span class="badge badge-late">+${r.daysLate} jours</span></td>
+      <td>${sentBadge}</td>
       <td class="num">${fmtCFA(r.expected)}</td>
       <td class="num text-green">${fmtCFA(r.paid)}</td>
       <td class="num text-red"><strong>${fmtCFA(r.remaining)}</strong></td>
       <td>
         <div style="display:flex; gap:6px; flex-wrap:wrap;">
-          <button class="btn btn-sm btn-primary" onclick="openJekoModal('${esc(r.tenant.id)}', '${r.ym}')">🔗 Lien &amp; QR Jèko</button>
-          <button class="btn btn-sm btn-secondary" onclick="openPaymentModal('${esc(r.tenant.id)}', '${r.ym}')">Régulariser</button>
-          <button class="btn btn-sm btn-ghost" onclick="openReminderModal('${esc(r.tenant.id)}', '${r.ym}')">Relancer</button>
+          <button class="btn btn-sm btn-primary" onclick="sendWhatsAppReminder('${esc(r.tenant.id)}', '${r.ym}', ${r.stage || 1})">📲 WhatsApp ${stageMeta.code}</button>
+          <button class="btn btn-sm btn-secondary" onclick="openReminderModal('${esc(r.tenant.id)}', '${r.ym}', ${r.stage || 1})">Modèles</button>
+          <button class="btn btn-sm btn-ghost" onclick="openJekoModal('${esc(r.tenant.id)}', '${r.ym}')">🔗 Jèko</button>
+          <button class="btn btn-sm btn-ghost" onclick="openPaymentModal('${esc(r.tenant.id)}', '${r.ym}')">Régulariser</button>
         </div>
       </td>
-    </tr>`).join('')
-    : `<tr><td colspan="10" class="text-muted" style="text-align:center; padding:28px;">Aucun retard de paiement en ${selectedYear}.</td></tr>`;
+    </tr>`;
+  }).join('')
+    : `<tr><td colspan="11" class="text-muted" style="text-align:center; padding:28px;">Aucun dossier correspondant pour ${selectedYear}.</td></tr>`;
 
   document.getElementById('late-payments-tfoot').innerHTML = `
     <tr>
-      <td colspan="6">TOTAL DES RETARDS — ${items.length} dossier(s)</td>
+      <td colspan="7">TOTAL DES RETARDS — ${items.length} dossier(s)</td>
       <td class="num">${fmtCFA(sum(items, r => r.expected))}</td>
       <td class="num text-green">${fmtCFA(sum(items, r => r.paid))}</td>
       <td class="num text-red">${fmtCFA(sum(items, r => r.remaining))}</td>
@@ -1949,20 +2030,122 @@ function openReceiptForMonth(tenantId, ym) {
   document.getElementById('receipt-modal').classList.add('open');
 }
 
-function openReminderModal(tenantId, ym) {
+function buildWhatsAppUrl(phone, msg) {
+  let digits = String(phone || '').replace(/\D/g, '');
+  if (digits.length === 10 && !digits.startsWith('225')) digits = '225' + digits;
+  return digits
+    ? `https://wa.me/${digits}?text=${encodeURIComponent(msg)}`
+    : `https://wa.me/?text=${encodeURIComponent(msg)}`;
+}
+
+function buildWhatsAppReminderMessage(db, t, st, stage) {
+  const jekoLink = db.settings?.jekoPaymentLink || 'https://pay.jeko.africa/pl/7932bfdd-fef8-4626-89f1-2939dff6160b';
+  const unitLabel = `logement N° ${t.unitNo || '—'} (${t.unit}, ${t.city})`;
+  const periodLabel = fmtPeriodLabel(st.ym);
+  const dueStr = fmtDateFR(st.dueDate);
+  const remStr = fmtCFA(st.remaining);
+
+  if (stage === 15) {
+    return `Bonjour ${t.name},\n\n[RAPPEL URGENT — J+15]\nMalgré nos précédentes relances, votre loyer de ${periodLabel} pour le ${unitLabel} (échéance du ${dueStr}) reste impayé à hauteur de ${remStr}, soit ${st.daysLate} jour(s) de retard.\n\nNous vous prions de bien vouloir procéder au règlement immédiat via Wave ou Orange Money sur ce lien officiel Ahyi Rent :\n${jekoLink}\n\nMerci de nous transmettre la confirmation dès paiement effectué.\n\nCordialement,\nAhyi Rent — Gestion Rent Pay.`;
+  }
+  if (stage === 7) {
+    return `Bonjour ${t.name},\n\n[RELANCE — J+7]\nNous vous rappelons que votre loyer de ${periodLabel} pour le ${unitLabel}, dont la date limite était le ${dueStr}, présente toujours un reste à payer de ${remStr} (${st.daysLate} jour(s) de retard).\n\nMerci de régulariser votre situation sous 48h par Wave ou Orange Money en cliquant sur le lien :\n${jekoLink}\n\nCordialement,\nAhyi Rent — Gestion Rent Pay.`;
+  }
+  return `Bonjour ${t.name},\n\n[RAPPEL COURTOIS — J+1]\nSauf erreur ou omission de notre part, votre loyer de ${periodLabel} pour le ${unitLabel}, arrivé à échéance le ${dueStr}, présente un reste à payer de ${remStr} (${st.daysLate} jour(s) de retard).\n\nVous pouvez régler facilement par Wave ou Orange Money via ce lien :\n${jekoLink}\n\nCordialement,\nAhyi Rent — Gestion Rent Pay.`;
+}
+
+function markWhatsAppReminderSent(tenantId, ym, stage) {
+  const db = loadDB();
+  db.remindersSent = db.remindersSent || {};
+  db.remindersSent[getReminderLogKey(tenantId, ym, stage)] = new Date().toISOString();
+  saveDB(db);
+  renderLateTab(db);
+}
+
+function sendWhatsAppReminder(tenantId, ym, stage = null, customMsg = null) {
   const db = loadDB();
   const t = db.tenants.find(x => x.id === tenantId);
   if (!t) return;
   const st = computeTenantMonthStatus(db, t, ym);
-  const jekoLink = db.settings?.jekoPaymentLink || 'https://pay.jeko.africa/pl/7932bfdd-fef8-4626-89f1-2939dff6160b';
-  const msg = `Bonjour ${t.name},\n\nSauf erreur de notre part, votre loyer de ${fmtPeriodLabel(ym)} pour le logement N° ${t.unitNo || '—'} (${t.unit}, ${t.city}), dont la date limite était le ${fmtDateFR(st.dueDate)}, présente un reste à payer de ${fmtCFA(st.remaining)} (${st.daysLate} jours de retard).\n\nVeuillez payer pour Ahyi Rent (Wave ou Orange Money) en cliquant sur le lien :\n${jekoLink}\n\nCordialement,\nAhyi Rent — Gestion Rent Pay.`;
+  const activeStage = Number(stage) || getReminderStageForDays(st.daysLate) || 1;
+  const msg = customMsg != null ? customMsg : buildWhatsAppReminderMessage(db, t, st, activeStage);
+  markWhatsAppReminderSent(tenantId, ym, activeStage);
 
-  document.getElementById('receipt-modal-title').textContent = 'Message de Relance (Jèko — Ahyi Rent)';
+  const waUrl = buildWhatsAppUrl(t.phone, msg);
+  window.open(waUrl, '_blank', 'noopener,noreferrer');
+  showNotificationToast(
+    `Relance WhatsApp ${REMINDER_STAGES[activeStage]?.code || 'J+1'} ouverte`,
+    `${t.name} (${t.unitNo || t.unit}) · ${fmtCFA(st.remaining)}`
+  );
+}
+
+function openReminderModal(tenantId, ym, forcedStage = null) {
+  const db = loadDB();
+  const t = db.tenants.find(x => x.id === tenantId);
+  if (!t) return;
+  const st = computeTenantMonthStatus(db, t, ym);
+  const stage = Number(forcedStage) || getReminderStageForDays(st.daysLate) || 1;
+  const msg = buildWhatsAppReminderMessage(db, t, st, stage);
+  const sentAt = getReminderSentAt(db, t.id, ym, stage);
+
+  document.getElementById('receipt-modal-title').textContent = `Relance WhatsApp (${REMINDER_STAGES[stage]?.code || 'J+1'})`;
   document.getElementById('receipt-modal-body').innerHTML = `
-    <p class="text-muted" style="margin-bottom:10px;">${t.phone ? `Message à envoyer au <strong>${esc(t.phone)}</strong> :` : 'Téléphone non renseigné — message à remettre au locataire :'}</p>
-    <textarea class="input-field" style="min-height:180px; line-height:1.6;" readonly>${esc(msg)}</textarea>
-    <div style="margin-top:10px; display:flex; gap:8px;">
-      <button type="button" class="btn btn-sm btn-primary" onclick="closeModal('receipt-modal'); openJekoModal('${esc(t.id)}', '${esc(ym)}')">🔗 Ouvrir Lien &amp; QR Jèko</button>
+    <div class="relance-stage-tabs">
+      ${[1, 7, 15].map(s => `
+        <button type="button" class="relance-stage-tab ${s === stage ? 'active' : ''}" onclick="openReminderModal('${esc(t.id)}', '${esc(ym)}', ${s})">
+          ${REMINDER_STAGES[s].code} · ${REMINDER_STAGES[s].short}
+        </button>`).join('')}
+    </div>
+    <p class="text-muted" style="margin-bottom:8px;">
+      ${t.phone ? `Destinataire : <strong>${esc(t.name)}</strong> (${esc(t.phone)})` : `Destinataire : <strong>${esc(t.name)}</strong> — Téléphone non renseigné`}
+      ${sentAt ? ` · <span class="badge badge-sent">✓ Déjà envoyé le ${fmtDateFR(sentAt.slice(0, 10))}</span>` : ''}
+    </p>
+    <textarea id="reminder-msg-textarea" class="input-field" style="min-height:195px; line-height:1.55;">${esc(msg)}</textarea>
+    <div style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap;">
+      <button type="button" class="btn btn-sm btn-primary" onclick="sendWhatsAppReminder('${esc(t.id)}', '${esc(ym)}', ${stage}, document.getElementById('reminder-msg-textarea').value); openReminderModal('${esc(t.id)}', '${esc(ym)}', ${stage});">
+        📲 Envoyer sur WhatsApp (${REMINDER_STAGES[stage].code})
+      </button>
+      <button type="button" class="btn btn-sm btn-secondary" onclick="navigator.clipboard?.writeText(document.getElementById('reminder-msg-textarea').value); showNotificationToast('Message copié', 'Prêt à coller dans WhatsApp.');">
+        📋 Copier le message
+      </button>
+      <button type="button" class="btn btn-sm btn-ghost" onclick="closeModal('receipt-modal'); openJekoModal('${esc(t.id)}', '${esc(ym)}')">
+        🔗 Lien &amp; QR Jèko
+      </button>
+    </div>`;
+  document.getElementById('receipt-modal').classList.add('open');
+}
+
+function openWhatsAppQueueModal(skipCount = 0) {
+  const db = loadDB();
+  const pending = getYearLateItems(db, selectedYear).filter(r => r.stage > 0 && !r.sentAt);
+  if (!pending.length) {
+    closeModal('receipt-modal');
+    showNotificationToast('Relances à jour', `Toutes les relances J+1, J+7 et J+15 de ${selectedYear} ont déjà été envoyées.`);
+    return;
+  }
+
+  const idx = skipCount % pending.length;
+  const current = pending[idx];
+  const stageMeta = REMINDER_STAGES[current.stage] || REMINDER_STAGES[1];
+  const msg = buildWhatsAppReminderMessage(db, current.tenant, current, current.stage);
+
+  document.getElementById('receipt-modal-title').textContent = `File de relances WhatsApp (${pending.length} restante(s))`;
+  document.getElementById('receipt-modal-body').innerHTML = `
+    <div class="info-note" style="margin-bottom:12px;">
+      Dossier <strong>${idx + 1} / ${pending.length}</strong> · Palier <span class="badge badge-late">${stageMeta.code}</span> (+${current.daysLate} jours de retard)
+      <br />Locataire : <strong>${esc(current.tenant.name)}</strong> · ${current.tenant.phone ? esc(current.tenant.phone) : '<span class="text-red">Numéro manquant</span>'} · Reste : <strong>${fmtCFA(current.remaining)}</strong>
+    </div>
+    <textarea id="queue-msg-textarea" class="input-field" style="min-height:185px; line-height:1.55;">${esc(msg)}</textarea>
+    <div style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap;">
+      <button type="button" class="btn btn-sm btn-primary" onclick="sendWhatsAppReminder('${esc(current.tenant.id)}', '${esc(current.ym)}', ${current.stage}, document.getElementById('queue-msg-textarea').value); openWhatsAppQueueModal(${idx});">
+        📲 Envoyer sur WhatsApp &amp; Suivant →
+      </button>
+      <button type="button" class="btn btn-sm btn-secondary" onclick="markWhatsAppReminderSent('${esc(current.tenant.id)}', '${esc(current.ym)}', ${current.stage}); openWhatsAppQueueModal(${idx});">
+        ✓ Marquer envoyé sans ouvrir
+      </button>
+      <button type="button" class="btn btn-sm btn-ghost" onclick="openWhatsAppQueueModal(${idx + 1})">
+        Passer au suivant →
+      </button>
     </div>`;
   document.getElementById('receipt-modal').classList.add('open');
 }
@@ -2186,12 +2369,7 @@ function sendJekoWhatsApp() {
   const tid = document.getElementById('jeko-tenant')?.value;
   const t = db.tenants.find(x => x.id === tid);
   const msg = document.getElementById('jeko-msg-box')?.value || '';
-  let digits = String(t?.phone || '').replace(/\D/g, '');
-  if (digits.length === 10 && !digits.startsWith('225')) digits = '225' + digits;
-  const waUrl = digits
-    ? `https://wa.me/${digits}?text=${encodeURIComponent(msg)}`
-    : `https://wa.me/?text=${encodeURIComponent(msg)}`;
-  window.open(waUrl, '_blank', 'noopener,noreferrer');
+  window.open(buildWhatsAppUrl(t?.phone, msg), '_blank', 'noopener,noreferrer');
 }
 
 function confirmFromJekoModal() {
@@ -2312,7 +2490,23 @@ document.addEventListener('keydown', e => {
 });
 
 /* ── RAFRAÎCHISSEMENT GLOBAL ─────────────────────────────── */
+let rentPayInitialized = false;
+let rentPayReminderNotified = false;
+
+function notifyPendingWhatsAppReminders(db) {
+  if (rentPayReminderNotified) return;
+  rentPayReminderNotified = true;
+  const pending = getYearLateItems(db, selectedYear).filter(r => r.stage > 0 && !r.sentAt);
+  if (pending.length > 0) {
+    showNotificationToast(
+      `Relances WhatsApp prêtes (${pending.length})`,
+      `${pending.length} loyer(s) ont dépassé J+1, J+7 ou J+15. Ouvrez l'onglet « Retards » pour envoyer.`
+    );
+  }
+}
+
 function refreshAll() {
+  if (window.RentPayAuth && !window.RentPayAuth.isAuthenticated()) return;
   const db = loadDB();
   populateZoneFilters(db);
   renderDashboard(db);
@@ -2326,7 +2520,29 @@ function refreshAll() {
   renderTenantsTab();
 }
 
-document.addEventListener('DOMContentLoaded', () => {
-  initPeriodSelectors();
+window.initRentPayApp = function () {
+  if (!rentPayInitialized) {
+    initPeriodSelectors();
+    rentPayInitialized = true;
+  }
   refreshAll();
+  notifyPendingWhatsAppReminders(loadDB());
+};
+
+window.clearRentPaySensitiveDOM = function () {
+  [
+    'zone-recap-tbody', 'zone-recap-tfoot', 'dash-mm-list', 'dash-alerts-box',
+    'rents-full-tbody', 'rents-full-tfoot', 'monthly-bars-chart',
+    'late-payments-tbody', 'late-payments-tfoot', 'mm-transactions-tbody',
+    'repairs-tbody', 'taxes-tbody', 'rent-amounts-tbody', 'tenants-tbody'
+  ].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = '';
+  });
+};
+
+document.addEventListener('DOMContentLoaded', () => {
+  if (!window.RentPayAuth) {
+    window.initRentPayApp();
+  }
 });
